@@ -5,6 +5,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Version3Client } from 'jira.js';
 import { z } from 'zod';
+import https from 'https';
+import { URL } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,6 +18,9 @@ try {
 } catch (e) {
   console.error("Error loading .env file:", e);
 }
+
+// Disable SSL certificate verification for corporate networks
+process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0";
 
 // Initialize Jira client
 const jira = new Version3Client({
@@ -132,7 +137,7 @@ server.tool(
     try {
       const query = jql || 'assignee = currentUser() ORDER BY updated DESC';
       const tickets = await jira.issueSearch.searchForIssuesUsingJql({ jql: query });
-      
+
       if (!tickets.issues || tickets.issues.length === 0) {
         return {
           content: [{ type: "text", text: "No tickets found" }],
@@ -236,7 +241,7 @@ server.tool(
 
     try {
       const commentsResult = await jira.issueComments.getComments({ issueIdOrKey: ticketId });
-      
+
       if (!commentsResult.comments || commentsResult.comments.length === 0) {
         return {
           content: [{ type: "text", text: "No comments found for this ticket." }],
@@ -246,7 +251,7 @@ server.tool(
       const formattedComments = commentsResult.comments.map(comment => {
         const author = comment.author?.displayName || 'Unknown Author';
         // Comments also use ADF, so we need to parse them
-        const body = extractTextFromADF(comment.body) || 'No comment body'; 
+        const body = extractTextFromADF(comment.body) || 'No comment body';
         const createdDate = comment.created ? new Date(comment.created).toLocaleString() : 'Unknown date';
         return `[${createdDate}] ${author}:\n${body.trim()}\n---`; // Added trim() and separator
       }).join('\n\n'); // Separate comments with double newline
@@ -423,13 +428,13 @@ server.tool(
         const summary = issue.fields?.summary || 'No summary';
         const status = issue.fields?.status?.name || 'Unknown status';
         const project = issue.fields?.project?.key || 'Unknown project';
-        const updated = issue.fields?.updated ? 
+        const updated = issue.fields?.updated ?
           new Date(issue.fields.updated).toLocaleString() :
           'Unknown date';
-        const description = issue.fields?.description ? 
-          extractTextFromADF(issue.fields.description) : 
+        const description = issue.fields?.description ?
+          extractTextFromADF(issue.fields.description) :
           'No description';
-        
+
         return `[${project}] ${issue.key}: ${summary}
 Status: ${status} (Updated: ${updated})
 Description:
@@ -447,6 +452,90 @@ ${description.trim()}
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
       return {
         content: [{ type: "text", text: `Failed to search tickets: ${errorMessage}` }],
+      };
+    }
+  }
+);
+
+// Helper function to fetch Confluence page content
+async function fetchConfluencePage(pageId: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = `${process.env.JIRA_HOST}/wiki/rest/api/content/${pageId}?expand=body.storage`;
+    const auth = Buffer.from(`${process.env.JIRA_EMAIL}:${process.env.JIRA_API_TOKEN}`).toString('base64');
+
+    const options = {
+      hostname: new URL(process.env.JIRA_HOST!).hostname,
+      path: `/wiki/rest/api/content/${pageId}?expand=body.storage`,
+      method: 'GET',
+      headers: {
+        'Authorization': `Basic ${auth}`,
+        'Accept': 'application/json',
+        'Content-Type': 'application/json'
+      },
+      rejectUnauthorized: false // For corporate networks
+    };
+
+    const req = https.request(options, (res) => {
+      let data = '';
+
+      res.on('data', (chunk) => {
+        data += chunk;
+      });
+
+      res.on('end', () => {
+        try {
+          const response = JSON.parse(data);
+          if (response.body && response.body.storage) {
+            // Extract text content from HTML storage format
+            const content = response.body.storage.value
+              .replace(/<[^>]*>/g, '') // Remove HTML tags
+              .replace(/&nbsp;/g, ' ') // Replace non-breaking spaces
+              .replace(/&amp;/g, '&') // Replace HTML entities
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/&quot;/g, '"')
+              .trim();
+
+            resolve(`Title: ${response.title}\n\n${content}`);
+          } else {
+            resolve('No content found');
+          }
+        } catch (error) {
+          reject(new Error(`Failed to parse response: ${error}`));
+        }
+      });
+    });
+
+    req.on('error', (error) => {
+      reject(error);
+    });
+
+    req.end();
+  });
+}
+
+server.tool(
+  "get_confluence_page",
+  "Get content from a Confluence page",
+  {
+    pageId: z.string().describe("The Confluence page ID (e.g., 3908305842)"),
+  },
+  async ({ pageId }: { pageId: string }) => {
+    const configError = validateJiraConfig();
+    if (configError) {
+      return {
+        content: [{ type: "text", text: `Configuration error: ${configError}` }],
+      };
+    }
+
+    try {
+      const content = await fetchConfluencePage(pageId);
+      return {
+        content: [{ type: "text", text: content }],
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Failed to fetch Confluence page: ${(error as Error).message}` }],
       };
     }
   }
@@ -491,4 +580,4 @@ process.on('uncaughtException', (error) => {
 main().catch((error) => {
   console.error("Fatal error in main():", error);
   process.exit(1);
-}); 
+});
